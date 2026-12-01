@@ -6,6 +6,12 @@ utils.is_windows = wezterm.target_triple == "x86_64-pc-windows-msvc"
 utils.is_mac = (wezterm.target_triple == "x86_64-apple-darwin" or wezterm.target_triple == "aarch64-apple-darwin")
 utils.separator = utils.is_windows and "\\" or "/"
 
+-- The Enter key ending each line a restore types into a pane. A terminal
+-- Enter is a bare CR on Windows: PSReadLine reads CRLF as Enter followed by a
+-- second key, and that stray LF lands in the next prompt -- in front of the
+-- next line typed, such as "claude --resume <id>".
+utils.ENTER = utils.is_windows and "\r" or "\r\n"
+
 -- Helper function to remove formatting esc sequences in the string
 ---@param str string
 ---@return string
@@ -92,58 +98,10 @@ local function shell_mkdir(path)
 	end
 end
 
--- Normalise separators and strip the root prefix from path.
--- Returns the platform separator, the root component (e.g. "C:\", "/", "\\"),
--- and the remaining path with the root removed.
--- On Windows forward slashes are converted to backslashes before parsing.
----@param path string
----@return string sep, string root, string stripped
-local function parse_root(path)
-	local sep
-	if utils.is_windows then
-		sep = "\\"
-		path = path:gsub("/", sep)
-	else
-		sep = "/"
-	end
-
-	local root = ""
-	if utils.is_windows then
-		local drive = path:match("^(%a:)[/\\]")
-		if drive then
-			-- Absolute path (e.g. C:\foo): capture "C:", append sep to form "C:\",
-			-- then strip the 3-char prefix so the remainder is "foo\...".
-			root = drive .. sep
-			path = path:sub(4)
-		elseif path:match("^%a:[^/\\]") then
-			-- Drive-relative path (e.g. C:foo); normalise to absolute from drive root.
-			-- Strip the 2-char "C:" prefix; root gets the explicit separator added.
-			root = path:sub(1, 2) .. sep
-			path = path:sub(3)
-		elseif path:sub(1, 2) == "\\\\" then
-			-- UNC path (e.g. \\server\share\...): strip the 2-char "\\" prefix.
-			-- The server and share components cannot be created via mkdir;
-			-- this only works when the share already exists.
-			root = "\\\\"
-			path = path:sub(3)
-		end
-	else
-		if path:sub(1, 1) == "/" then
-			-- Absolute Unix path: strip the leading separator; root is "/".
-			root = "/"
-			path = path:sub(2)
-		end
-	end
-
-	return sep, root, path
-end
-
 -- Probe-write check: attempts to create and immediately remove a temp file
--- inside path. More reliable than os.rename on Windows, where open handles
--- held by WezTerm itself cause os.rename(dir, dir) to return nil even when
--- the directory exists and is fully usable.
--- A unique suffix from tostring({}) (table address) avoids collisions across
--- concurrent processes or calls.
+-- inside path. Used to detect "directory exists and is writable" — sufficient
+-- for the leaf state directories we own under AppData / ~/.claude. We do NOT
+-- probe ancestor directories (see ensure_folder_exists for why).
 local function dir_is_accessible(path)
 	local probe = path .. utils.separator .. ".resurrect_probe_" .. tostring({}):gsub("[^%w]", "")
 	local f = io.open(probe, "w")
@@ -155,54 +113,49 @@ local function dir_is_accessible(path)
 	return false
 end
 
--- Ensure a single already-assembled path exists, creating it if necessary.
--- Returns false if the directory could not be created or verified.
+-- Create the folder if it does not exist.
+-- Issue #125: previously this walked every ancestor and probe-wrote each one,
+-- which fired shell_mkdir (a cmd.exe spawn → visible window flash) on every
+-- launch for ancestors that exist but aren't writable to the current user
+-- (e.g. C:\Users on a non-admin Windows account). Now we only check the
+-- target itself; cmd's mkdir and `mkdir -p` both create intermediates
+-- automatically, so the walk was pure overhead AND the source of the flicker.
 ---@param path string
----@return boolean
-local function mkdir_if_missing(path)
-	-- Probe-write is the primary existence check. os.rename is skipped because
-	-- it gives false negatives on Windows when WezTerm holds open handles,
-	-- which would cause shell_mkdir to be called on every startup for
-	-- directories that already exist, producing visible cmd.exe window flashes.
+---@return boolean success
+function utils.ensure_folder_exists(path)
+	if utils.is_windows then
+		path = path:gsub("/", "\\")
+		-- Normalise drive-relative paths (C:foo) to absolute (C:\foo). cmd's
+		-- mkdir would otherwise interpret them relative to the current dir on
+		-- drive C:, which is rarely what the caller intended.
+		local drive = path:match("^(%a:)[^\\]")
+		if drive then
+			path = drive .. "\\" .. path:sub(3)
+		end
+	end
+	path = path:gsub("[/\\]+$", "")
+	if path == "" then
+		return true
+	end
 	if dir_is_accessible(path) then
 		return true
 	end
 	if shell_mkdir(path) then
-		-- Post-verify: confirm the directory is actually usable after creation.
 		return dir_is_accessible(path)
 	end
 	return false
 end
 
--- Create the folder if it does not exist.
--- Drive-relative paths on Windows (e.g. C:foo\bar) are normalised to absolute
--- from the drive root (C:\foo\bar). UNC paths (\\server\share\...) are
--- supported only when the server and share components already exist.
--- Path components are not sanitized; . and .. segments produce undefined behavior.
----@param path string
----@return boolean success
-function utils.ensure_folder_exists(path)
-	local sep, root, stripped = parse_root(path)
-	local current = root
-	for part in string.gmatch(stripped, "[^" .. sep .. "]+") do
-		if current == "" then
-			current = part
-		elseif current:sub(-1) == sep then
-			current = current .. part
-		else
-			current = current .. sep .. part
-		end
-		if not mkdir_if_missing(current) then
-			return false
-		end
-	end
-	return true
-end
-
 -- Characters that could enable command injection when a CWD is embedded in
 -- a shell command via send_text(). Blocks shell metacharacters plus \r\n
 -- (a newline in a path from a tampered state file could inject commands).
-utils.UNSAFE_CWD_PATTERN = "[;&|`$%(%)%{%}\r\n]"
+-- Quotes and redirections are blocked too: the path is quoted by
+-- wezterm.shell_join_args, which follows POSIX rules, while the shell it is
+-- typed into may be PowerShell or cmd. A path that can close the quote can
+-- add "> file" and truncate it. So is every other control character.
+-- (Windows itself forbids " < > | in paths; a ' is legal but rare, and such
+-- a pane is then left as a plain shell.)
+utils.UNSAFE_CWD_PATTERN = "[;&|`$%(%)%{%}\"'<>%c]"
 
 -- Validate that a CWD path is safe to embed in a shell command.
 ---@param cwd string
@@ -215,6 +168,36 @@ function utils.is_safe_cwd(cwd)
 		return false
 	end
 	return true
+end
+
+-- A copy of a table's top level (nil gives an empty table). The restore
+-- functions take their options through this: they record the window, tab and
+-- pane they are working on in the options, and that must not end up in a
+-- table the caller reuses for its next restore.
+---@param original table|nil
+---@return table copy
+function utils.shallow_copy(original)
+	local copy = {}
+	for k, v in pairs(original or {}) do
+		copy[k] = v
+	end
+	return copy
+end
+
+-- The options a restore function works with: its own copy of the caller's,
+-- marked once a fresh reading of the running sessions has been taken. Every
+-- restore that can lead to typing starts from a reading taken for it, not
+-- from one a selector took up to 10 seconds earlier; the functions it calls
+-- see the mark and do not read again.
+---@param opts table|nil
+---@return table
+function utils.restore_opts_with_fresh_liveness(opts)
+	local copy = utils.shallow_copy(opts)
+	if not copy.liveness_read then
+		require("resurrect.restore_guard").get_snapshot(true)
+		copy.liveness_read = true
+	end
+	return copy
 end
 
 -- deep copy

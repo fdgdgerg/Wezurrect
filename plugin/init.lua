@@ -22,6 +22,11 @@ local function init()
 	pub.state_manager = require("resurrect.state_manager")
 	pub.process_handlers = require("resurrect.process_handlers")
 	pub.instance_manager = require("resurrect.instance_manager")
+	pub.restore_guard = require("resurrect.restore_guard")
+	pub.guard_probe = require("resurrect.guard_probe")
+	pub.guard_probe.plugin_dir = plugin_path
+	-- One log line per config evaluation: which guard and commit are loaded.
+	pub.guard_probe.announce()
 end
 
 init()
@@ -38,7 +43,7 @@ init()
 ---   save_workspaces      = true
 ---   save_windows         = true
 ---   save_tabs            = true
----   keybindings          = true   -- add Alt+S/R/W/Shift+W/Shift+T bindings
+---   keybindings          = true   -- add Alt+S/R/W/Shift+W/Shift+T + Ctrl+Shift+B bindings
 ---   status_bar           = true   -- show save time + tab titles in right status
 ---   claude_hooks         = true   -- auto-configure Claude Code SessionStart hook
 ---   auto_restore_prompt  = true   -- show instance selector on startup if saved instances exist
@@ -81,6 +86,12 @@ function pub.setup(config, opts)
 	if opts.restore_delay then
 		pub.tab_state.process_restore_delay_seconds = opts.restore_delay
 	end
+
+	-- A dry run of a restore, triggered by the user var resurrect_guard_probe
+	-- (tools/guard-probe.ps1). Reads and reports only.
+	wezterm.on("user-var-changed", function(_, _, name, value)
+		pub.guard_probe.on_user_var(name, value)
+	end)
 
 	-- Restore on startup: show instance selector if saved instances exist,
 	-- otherwise fall back to current_state mechanism for backward compat
@@ -155,9 +166,7 @@ function pub.setup(config, opts)
 			key = "w",
 			mods = "ALT",
 			action = wezterm.action_callback(function(win, pane)
-				pub.state_manager.save_state(
-					pub.workspace_state.get_workspace_state()
-				)
+				pub.state_manager.save_state(pub.workspace_state.get_workspace_state())
 			end),
 		})
 
@@ -191,6 +200,15 @@ function pub.setup(config, opts)
 			mods = "ALT",
 			action = wezterm.action_callback(function(win, pane)
 				pub.instance_manager.show_instance_selector(win, pane, restore_opts)
+			end),
+		})
+
+		-- Ctrl+Shift+B: break the active pane out into a new window
+		table.insert(config.keys, {
+			key = "b",
+			mods = "CTRL|SHIFT",
+			action = wezterm.action_callback(function(win, pane)
+				pane:move_to_new_window()
 			end),
 		})
 	end
