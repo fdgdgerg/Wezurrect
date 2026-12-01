@@ -7,13 +7,8 @@ local function init()
 	-- enable_sub_modules()
 	local opts = {
 		auto = true,
-		-- Substring(s) present in the encoded plugin path. wezterm caches by the
-		-- URL the user supplied (NOT the redirect target), so paths can be
-		-- "...sZsYedPoolsZsWezurrect" (canonical URL) OR
-		-- "...sZsYedPoolsZsresurrectsDswezterm" (README's redirected URL).
-		-- "YedPool" is the only substring common to both forms; it also
-		-- correctly excludes the upstream MLFlexer fork.
-		keywords = { "YedPool" },
+
+		keywords = { "fdgdgerg", "resurrect", "wezterm" },
 	}
 	local plugin_path = dev.setup(opts)
 
@@ -172,9 +167,7 @@ function pub.setup(config, opts)
 			key = "w",
 			mods = "ALT",
 			action = wezterm.action_callback(function(win, pane)
-				pub.state_manager.save_state(
-					pub.workspace_state.get_workspace_state()
-				)
+				pub.state_manager.save_state(pub.workspace_state.get_workspace_state())
 			end),
 		})
 
